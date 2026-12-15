@@ -230,6 +230,22 @@ def _enable_fp32_residual_stream(model: torch.nn.Module) -> None:
         print(f"[T4-Engine] Enabled fp32 residual stream on {patched} fp16 DiT blocks.", flush=True)
 
 
+def _materialize_non_buffer_tensors(model: torch.nn.Module, device: str) -> None:
+    """Recompute non-registered tensor attributes (e.g. SparseRotaryPositionEmbedder.freqs) left on meta device."""
+    from pixal3d.modules.attention.rope import RotaryPositionEmbedder
+    from pixal3d.modules.sparse.attention.rope import SparseRotaryPositionEmbedder
+
+    for mname, mod in model.named_modules():
+        if isinstance(mod, (SparseRotaryPositionEmbedder, RotaryPositionEmbedder)):
+            freqs_attr = getattr(mod, "freqs", None)
+            if isinstance(freqs_attr, torch.Tensor) and freqs_attr.is_meta:
+                freqs = torch.arange(mod.freq_dim, dtype=torch.float32, device=device) / mod.freq_dim
+                mod.freqs = mod.rope_freq[0] / (mod.rope_freq[1] ** freqs)
+        for attr, val in mod.__dict__.items():
+            if isinstance(val, torch.Tensor) and val.is_meta:
+                raise RuntimeError(f"Unmaterialized meta tensor left on {mname}.{attr} ({type(mod).__name__})")
+
+
 def load_model_streaming(
     model_path: str,
     subpath: str,
@@ -274,6 +290,7 @@ def load_model_streaming(
         _enable_fp32_residual_stream(model)
 
     model.to_empty(device=device)
+    _materialize_non_buffer_tensors(model, device=device)
 
     # Stream weights key-by-key from disk directly onto target device & dtype
     param_map = dict(model.named_parameters())
