@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.glb
+*.log
+.env
+outputs/
+tmp_inputs/
+autotune_cache.json
+public_url.txt
+*.tar.gz
+.ipynb_checkpoints/
