@@ -108,6 +108,8 @@ python -c "from pyngrok import ngrok; import os, time; ngrok.set_auth_token(os.e
 
 ## REST API Reference (`server.py`)
 
+> **Full Client & Integration Guide:** See **[API_GUIDE.md](API_GUIDE.md)** for complete request/response schemas, all 10 job stages, error codes, and copy-pasteable clients in **cURL**, **Bash**, **Python (`requests` & async `httpx`)**, **TypeScript / Next.js (`fetch`)**, **Axios**, **Three.js / `<model-viewer>`**, **Flutter / Dart**, **Postman**, **External Text-to-Image API**, and **Direct CLI / Python Engine**.
+
 CORS is enabled (`allow_origins=["*"]`) so Next.js / React / browser clients can call all endpoints directly. When calling through ngrok's free tier, include the header `ngrok-skip-browser-warning: true`.
 
 | Method & Path | Description |
@@ -209,6 +211,7 @@ export async function generate3DModel({ file = null, prompt = "", resolution = 1
 
 ```text
 .
+├── API_GUIDE.md                     # Complete API reference & client examples (cURL, Python, JS/Next.js, Axios, Flutter, Postman, CLI)
 ├── Pixal3D_T4_FastAPI_Colab.ipynb   # One-click fast-start Google Colab notebook (GitHub Release + Drive cache + ngrok)
 ├── pixal3d_t4_engine.py             # T4 sm_75 & 12 GB RAM disk-backed stage-by-stage Pixal3D engine
 ├── server.py                        # Production FastAPI service (/health, /generate, /jobs/{id}, /download)
