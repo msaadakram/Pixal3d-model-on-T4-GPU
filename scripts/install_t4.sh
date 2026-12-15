@@ -57,7 +57,8 @@ uv pip install --python "$PY" --force-reinstall --no-deps \
 echo "=== 4. Install sm_75 CUDA Extensions (GitHub Release Fast Path -> Source Fallback) ==="
 ARCHIVE="/tmp/pixal3d_sm75_extensions.tar.gz"
 if curl -fL --retry 3 -o "$ARCHIVE" "$RELEASE_URL"; then
-  echo "Extracting precompiled sm_75 extensions into ${SITE}..."
+  echo "Cleaning prior extension folders (e.g. MoGe's transitive flex_gemm) and extracting precompiled sm_75 archive into ${SITE}..."
+  rm -rf "${SITE}"/nvdiffrast* "${SITE}"/_nvdiffrast* "${SITE}"/nvdiffrec* "${SITE}"/flex_gemm* "${SITE}"/cumesh* "${SITE}"/o_voxel*
   tar -xzf "$ARCHIVE" -C "$SITE"
   rm -f "$ARCHIVE"
 else
@@ -84,6 +85,7 @@ sed -i 's|Ruicheng/moge-2-vitl|microsoft/moge-2-vitl|g' "${PIXAL3D_DIR}/inferenc
 
 echo "=== 6. Smoke-Test All Extensions on GPU ==="
 "$PY" -c "
-import torch, natten, nvdiffrast.torch, nvdiffrec_render, flex_gemm, cumesh, o_voxel, fastapi, pyngrok
+import torch, natten, nvdiffrast.torch, nvdiffrec_render, flex_gemm, cumesh, o_voxel, o_voxel.postprocess, fastapi, pyngrok
+from flex_gemm.ops.grid_sample import grid_sample_3d
 print('SETUP COMPLETE:', torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
 "

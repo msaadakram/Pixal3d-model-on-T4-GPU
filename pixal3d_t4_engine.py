@@ -266,16 +266,20 @@ def load_model_streaming(
             model_args["dtype"] = "float16"
             converted_bf16_to_fp16 = True
 
-    # Build model on CPU (blocks are already fp16 -> ~2.7 GB max for 1.3B DiT)
+    # Construct model on meta device (0 RAM, skips 1.3B CPU random init) then stream directly to GPU
     model_cls = pixal3d_models.__getattr__(config["name"])
-    model = model_cls(**model_args)
+    with torch.device("meta"):
+        model = model_cls(**model_args)
     if converted_bf16_to_fp16:
         _enable_fp32_residual_stream(model)
 
-    # Stream weights key-by-key from disk directly into target parameter dtypes
+    model.to_empty(device=device)
+
+    # Stream weights key-by-key from disk directly onto target device & dtype
     param_map = dict(model.named_parameters())
     buf_map = dict(model.named_buffers())
-    with safe_open(st_file, framework="pt", device="cpu") as sf:
+    st_device = str(device)
+    with safe_open(st_file, framework="pt", device=st_device) as sf:
         for key in sf.keys():
             if key in param_map:
                 target = param_map[key]
@@ -290,7 +294,6 @@ def load_model_streaming(
 
     model.eval()
     model.requires_grad_(False)
-    model.to(device)
     free_memory()
     return model
 
