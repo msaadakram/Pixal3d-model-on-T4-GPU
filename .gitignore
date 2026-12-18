@@ -6,6 +6,10 @@ __pycache__/
 outputs/
 tmp_inputs/
 autotune_cache.json
+autotune_cache.json.lock
 public_url.txt
 *.tar.gz
 .ipynb_checkpoints/
+.pytest_cache/
+pixal3d_fp16_cache/
+

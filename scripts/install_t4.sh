@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Automated T4 (sm_75, CUDA 13.0, Python 3.12) setup for TencentARC/Pixal3D + FastAPI service.
+# Automated T4-Turbo v2.0 (sm_75, CUDA 13.0, Python 3.12) setup for TencentARC/Pixal3D + FastAPI service.
 # Downloads precompiled sm_75 extensions from GitHub Releases (~3s) or compiles from source if unavailable.
 set -euo pipefail
 
@@ -45,11 +45,11 @@ fi
 
 uv pip install --python "$PY" \
   ninja wheel packaging lpips tensorboard pandas einops safetensors huggingface-hub \
-  fastapi "uvicorn[standard]" python-multipart httpx pyngrok scipy \
+  fastapi "uvicorn[standard]" python-multipart httpx pyngrok scipy psutil pytest \
   "git+https://github.com/microsoft/MoGe.git" \
   pillow==12.0.0 imageio==2.37.2 imageio-ffmpeg==0.6.0 tqdm==4.67.1 easydict==1.13 \
   opencv-python-headless==4.12.0.88 "trimesh>=4.11" transformers==4.57.3 \
-  zstandard==0.25.0 kornia==0.8.2 timm==1.0.22 diffusers==0.37.1 accelerate==1.13.0 plyfile==1.1.3
+  zstandard==0.25.0 kornia==0.8.2 timm==1.0.22 diffusers==0.37.1 accelerate==1.13.0 plyfile==1.13
 
 uv pip install --python "$PY" --force-reinstall --no-deps \
   https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl
@@ -78,14 +78,59 @@ else
   "$PIP" install --no-build-isolation /tmp/extensions/o-voxel
 fi
 
-echo "=== 5. Overlay T4 Streaming Engine, FastAPI Server & Patched inference.py ==="
+echo "=== 5. Overlay T4-Turbo v2.0 Kernels, Engine, Server, GLB Verifier & Patched CLI ==="
+cp "${DEPLOY_REPO}/pixal3d_t4_kernels.py" "${PIXAL3D_DIR}/pixal3d_t4_kernels.py"
 cp "${DEPLOY_REPO}/pixal3d_t4_engine.py" "${PIXAL3D_DIR}/pixal3d_t4_engine.py"
 cp "${DEPLOY_REPO}/server.py" "${PIXAL3D_DIR}/server.py"
+cp "${DEPLOY_REPO}/verify_glb.py" "${PIXAL3D_DIR}/verify_glb.py"
 sed -i 's|Ruicheng/moge-2-vitl|microsoft/moge-2-vitl|g' "${PIXAL3D_DIR}/inference.py"
 
-echo "=== 6. Smoke-Test All Extensions on GPU ==="
+# Patch inference.py so --low_vram delegates cleanly to T4-Turbo v2.0 engine on sm_75 GPUs
+"$PY" - "${PIXAL3D_DIR}/inference.py" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+marker = "# [T4-TURBO-DELEGATE]"
+if marker not in txt:
+    target = "    # Load models\n    pipeline = init_pipeline(model_path, low_vram=low_vram)"
+    replacement = (
+        f"    {marker}\n"
+        "    if low_vram:\n"
+        "        from pixal3d_t4_engine import run_pixal3d_t4\n"
+        "        run_pixal3d_t4(\n"
+        "            image_path=image_path,\n"
+        "            output_path=output_path,\n"
+        "            resolution=resolution if resolution > 0 else 1024,\n"
+        "            texture_size=2048,\n"
+        "            seed=seed,\n"
+        "            manual_fov=manual_fov,\n"
+        "            model_path=model_path,\n"
+        "            max_num_tokens=max_num_tokens,\n"
+        "            ss_sampling_steps=ss_sampling_steps,\n"
+        "            shape_slat_sampling_steps=shape_slat_sampling_steps,\n"
+        "            tex_slat_sampling_steps=tex_slat_sampling_steps,\n"
+        "        )\n"
+        "        return\n"
+        "    # Load models\n"
+        "    pipeline = init_pipeline(model_path, low_vram=low_vram)"
+    )
+    if target in txt:
+        txt = txt.replace(target, replacement, 1)
+        p.write_text(txt, encoding="utf-8")
+        print("Patched inference.py --low_vram to delegate to T4-Turbo v2.0 engine.")
+PYEOF
+
+echo "=== 6. Smoke-Test All Extensions & Verify Fused Turing Kernels on GPU ==="
 "$PY" -c "
+import sys
+sys.path.insert(0, '${PIXAL3D_DIR}')
 import torch, natten, nvdiffrast.torch, nvdiffrec_render, flex_gemm, cumesh, o_voxel, o_voxel.postprocess, fastapi, pyngrok
 from flex_gemm.ops.grid_sample import grid_sample_3d
-print('SETUP COMPLETE:', torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
+import pixal3d_t4_kernels
+res = pixal3d_t4_kernels.verify_kernels(verbose=True)
+assert res['qk_norm_rope']['q_cos'] > 0.99999
+assert res['adaln_fp32_to_fp16']['cos'] > 0.99999
+print('SETUP COMPLETE (v2.0 Turbo):', torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
 "

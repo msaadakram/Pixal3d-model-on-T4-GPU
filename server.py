@@ -1,11 +1,13 @@
 """
-Production-ready FastAPI service for TencentARC/Pixal3D (built on Microsoft TRELLIS.2),
-engineered for NVIDIA Tesla T4 (16 GB VRAM, Turing sm_75) and 12 GB host RAM.
+Production-ready FastAPI service (v2.0) for TencentARC/Pixal3D (TRELLIS.2),
+engineered for NVIDIA Tesla T4 (16 GB VRAM, Turing sm_75) and 12 GB+ host RAM.
 
 Endpoints:
-  GET  /health               -> Service health, GPU name, and free/total VRAM
-  POST /generate             -> Submit image and/or text prompt job (returns job_id)
-  GET  /jobs/{job_id}        -> Poll job status (queued|processing|completed|failed)
+  GET  /health                 -> Service health, GPU util/VRAM/temp/power, FP16 cache status
+  POST /warmup                 -> Optional background trigger to build local FP16 checkpoint cache
+  POST /generate               -> Submit image and/or text prompt job (returns job_id)
+  GET  /jobs                   -> List recent jobs
+  GET  /jobs/{job_id}          -> Poll job status, stage, timings, output size, error
   GET  /jobs/{job_id}/download -> Stream generated .glb (Content-Type: model/gltf-binary)
 """
 
@@ -17,13 +19,14 @@ import gc
 import io
 import logging
 import os
+import subprocess
 import sys
 import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 # Enforce T4-safe runtime configuration BEFORE importing torch/pixal3d
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
@@ -42,7 +45,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from PIL import Image, UnidentifiedImageError
 
-from pixal3d_t4_engine import free_memory, is_turing_or_older, run_pixal3d_t4
+from pixal3d_t4_engine import (
+    ENABLE_TURBO_KERNELS,
+    FP16_CACHE_DIR,
+    _available_ram_gb,
+    free_memory,
+    is_turing_or_older,
+    precache_fp16_checkpoints,
+    run_pixal3d_t4,
+)
 
 # ============================================================================
 # Configuration & Logging
@@ -80,31 +91,64 @@ class JobRecord:
     prompt: Optional[str] = None
     resolution: int = 1024
     texture_size: int = 2048
+    seed: int = 42
+    decimation_target: int = 500000
     output_path: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
+    timings: Optional[Dict[str, Any]] = None
 
     def to_status_dict(self) -> dict:
-        data = {
+        data: Dict[str, Any] = {
             "job_id": self.job_id,
             "status": self.status,
             "error": self.error,
             "stage": self.stage,
             "resolution": self.resolution,
             "texture_size": self.texture_size,
+            "seed": self.seed,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+        if self.started_at is not None:
+            end_t = self.finished_at if self.finished_at is not None else time.time()
+            data["elapsed_sec"] = round(end_t - self.started_at, 2)
         if self.output_path and os.path.exists(self.output_path):
             data["output_size_bytes"] = os.path.getsize(self.output_path)
+        if self.timings:
+            data["timings"] = self.timings
         return data
 
 
 jobs: Dict[str, JobRecord] = {}
 gpu_lock = asyncio.Lock()
 background_tasks: set[asyncio.Task] = set()
+warmup_state: Dict[str, Any] = {"status": "idle", "files": 0, "error": None}
+
+
+def _query_gpu_telemetry() -> dict:
+    info: dict[str, Any] = {}
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,clocks.sm",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        parts = [p.strip() for p in out.split(",")]
+        if len(parts) >= 4:
+            info["gpu_util_pct"] = float(parts[0])
+            info["gpu_temp_c"] = float(parts[1])
+            info["gpu_power_w"] = float(parts[2])
+            info["gpu_sm_clock_mhz"] = float(parts[3])
+    except Exception:
+        pass
+    return info
 
 
 # ============================================================================
@@ -128,7 +172,6 @@ def generate_reference_image_from_prompt(prompt: str, save_path: Path, seed: int
     """
     studio_prompt = _build_studio_prompt(prompt)
 
-    # Optional external API path
     if EXTERNAL_TEXT2IMG_URL:
         logger.info("Generating reference image via external API: %s", EXTERNAL_TEXT2IMG_URL)
         headers = {"Content-Type": "application/json"}
@@ -159,7 +202,6 @@ def generate_reference_image_from_prompt(prompt: str, save_path: Path, seed: int
         img.save(save_path, format="PNG")
         return save_path
 
-    # Local lightweight fp16 text-to-image model (SDXL-Turbo)
     logger.info("Loading %s (fp16) for text-to-image reference generation...", DEFAULT_SDXL_MODEL)
     from diffusers import AutoPipelineForText2Image
 
@@ -171,12 +213,11 @@ def generate_reference_image_from_prompt(prompt: str, save_path: Path, seed: int
             variant="fp16",
             use_safetensors=True,
         )
-        # Let diffusers automatically upcast latents+VAE to fp32 during decode to prevent NaNs on T4
         if hasattr(pipe, "vae") and hasattr(pipe.vae, "config"):
             pipe.vae.config.force_upcast = True
         pipe = pipe.to("cuda")
         generator = torch.Generator(device="cuda").manual_seed(seed)
-        with torch.no_grad():
+        with torch.inference_mode():
             result = pipe(
                 prompt=studio_prompt,
                 num_inference_steps=4,
@@ -190,7 +231,6 @@ def generate_reference_image_from_prompt(prompt: str, save_path: Path, seed: int
         logger.info("Reference image saved to %s", save_path)
         return save_path
     finally:
-        # Immediately release ALL VRAM and RAM before invoking Pixal3D
         if pipe is not None:
             del pipe
         gc.collect()
@@ -211,6 +251,8 @@ def _execute_generation_sync(
     prompt: Optional[str],
     resolution: int,
     texture_size: int,
+    seed: int,
+    decimation_target: int,
 ) -> None:
     generated_ref_path: Optional[Path] = None
     try:
@@ -225,25 +267,30 @@ def _execute_generation_sync(
             assert prompt is not None
             job.stage = "text_to_image"
             generated_ref_path = TMP_INPUTS_DIR / f"{job.job_id}_ref.png"
-            input_image_path = generate_reference_image_from_prompt(prompt, generated_ref_path)
+            input_image_path = generate_reference_image_from_prompt(prompt, generated_ref_path, seed=seed)
 
         output_path = OUTPUTS_DIR / f"{job.job_id}.glb"
 
         def _update_stage(stage_name: str) -> None:
             job.stage = stage_name
 
+        timings: Dict[str, Any] = {}
         run_pixal3d_t4(
             image_path=str(input_image_path),
             output_path=str(output_path),
             resolution=resolution,
             texture_size=texture_size,
+            decimation_target=decimation_target,
+            seed=seed,
             on_stage=_update_stage,
+            timings_out=timings,
         )
 
         if not output_path.exists() or output_path.stat().st_size == 0:
             raise RuntimeError("Pixal3D finished without producing a non-empty .glb file.")
 
         job.output_path = str(output_path)
+        job.timings = timings
         job.stage = "completed"
         job.status = "completed"
         job.finished_at = time.time()
@@ -260,14 +307,13 @@ def _execute_generation_sync(
         job.finished_at = time.time()
         logger.error("[Job %s] Failed: %s\n%s", job.job_id, job.error, traceback.format_exc())
     finally:
-        # Clean up temporary input files while keeping ./outputs/{job_id}.glb
         for tmp_p in (temp_input_path, generated_ref_path):
             if tmp_p is not None and tmp_p.exists():
                 try:
                     tmp_p.unlink()
                 except OSError as rm_err:
                     logger.warning("Failed to delete temp file %s: %s", tmp_p, rm_err)
-        free_memory()
+        free_memory(sync=True, aggressive=True)
 
 
 async def _run_job_under_lock(
@@ -276,6 +322,8 @@ async def _run_job_under_lock(
     prompt: Optional[str],
     resolution: int,
     texture_size: int,
+    seed: int,
+    decimation_target: int,
 ) -> None:
     async with gpu_lock:
         await asyncio.to_thread(
@@ -285,6 +333,8 @@ async def _run_job_under_lock(
             prompt,
             resolution,
             texture_size,
+            seed,
+            decimation_target,
         )
 
 
@@ -293,12 +343,11 @@ async def _run_job_under_lock(
 # ============================================================================
 
 app = FastAPI(
-    title="Pixal3D Image/Text-to-3D API",
-    description="Production FastAPI service for TencentARC/Pixal3D (TRELLIS.2 backbone) on NVIDIA Tesla T4.",
-    version="1.0.0",
+    title="Pixal3D T4-Turbo Image/Text-to-3D API",
+    description="Lossless T4-Turbo v2.0 FastAPI service for TencentARC/Pixal3D (TRELLIS.2) on NVIDIA Tesla T4.",
+    version="2.0.0",
 )
 
-# Enable CORS for Next.js / browser frontends
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -323,21 +372,55 @@ async def health() -> dict:
         free_mb = round(free_bytes / (1024**2), 1)
         total_mb = round(total_bytes / (1024**2), 1)
 
-    return {
+    cache_dir = Path(FP16_CACHE_DIR)
+    cached_files = len(list(cache_dir.glob("*.safetensors"))) if cache_dir.exists() else 0
+
+    resp = {
         "status": "ok",
+        "engine_version": "2.0.0",
         "gpu_name": gpu_name,
         "compute_capability": compute_cap,
         "vram_free_mb": free_mb,
         "vram_total_mb": total_mb,
         "vram_free_gb": round(free_mb / 1024.0, 2),
         "vram_total_gb": round(total_mb / 1024.0, 2),
+        "ram_available_gb": round(_available_ram_gb(), 2),
         "attn_backend": os.environ.get("ATTN_BACKEND", "sdpa"),
         "dtype": "float16" if is_turing_or_older() else "bfloat16",
+        "turbo_kernels": ENABLE_TURBO_KERNELS,
+        "fp16_cache_files": cached_files,
+        "fp16_cache_ready": cached_files >= 6,
+        "warmup_status": warmup_state["status"],
         "low_vram": True,
         "max_resolution": MAX_RESOLUTION_T4,
         "queued_jobs": sum(1 for j in jobs.values() if j.status == "queued"),
         "processing_jobs": sum(1 for j in jobs.values() if j.status == "processing"),
     }
+    resp.update(_query_gpu_telemetry())
+    return resp
+
+
+@app.post("/warmup")
+async def warmup() -> dict:
+    """Trigger background pre-conversion of FP32 checkpoints to compact FP16 safetensors."""
+    if warmup_state["status"] == "running":
+        return {"status": "running", "message": "FP16 cache warmup already in progress."}
+
+    async def _do_warmup():
+        warmup_state["status"] = "running"
+        warmup_state["error"] = None
+        try:
+            built = await asyncio.to_thread(precache_fp16_checkpoints, include_moge=True)
+            warmup_state["files"] = len(built)
+            warmup_state["status"] = "ready"
+        except Exception as exc:
+            warmup_state["status"] = "failed"
+            warmup_state["error"] = f"{type(exc).__name__}: {exc}"
+
+    task = asyncio.create_task(_do_warmup())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return {"status": "started", "cache_dir": FP16_CACHE_DIR}
 
 
 @app.post("/generate")
@@ -346,6 +429,8 @@ async def generate(
     prompt: Optional[str] = Form(default=None),
     resolution: int = Form(default=1024),
     texture_size: int = Form(default=2048),
+    seed: int = Form(default=42),
+    decimation_target: int = Form(default=500000),
 ) -> dict:
     clean_prompt = prompt.strip() if prompt and prompt.strip() else None
     has_image = image is not None and bool(image.filename)
@@ -368,6 +453,12 @@ async def generate(
             detail="'texture_size' must be between 512 and 4096.",
         )
 
+    if decimation_target < 10000 or decimation_target > 2000000:
+        raise HTTPException(
+            status_code=400,
+            detail="'decimation_target' must be between 10000 and 2000000.",
+        )
+
     job_id = uuid.uuid4().hex
     temp_input_path: Optional[Path] = None
 
@@ -382,7 +473,6 @@ async def generate(
         raw_bytes = await image.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
-        # Validate decodable image via PIL
         try:
             with Image.open(io.BytesIO(raw_bytes)) as img_check:
                 img_check.verify()
@@ -400,16 +490,24 @@ async def generate(
         prompt=clean_prompt,
         resolution=resolution,
         texture_size=texture_size,
+        seed=seed,
+        decimation_target=decimation_target,
     )
     jobs[job_id] = job
 
     task = asyncio.create_task(
-        _run_job_under_lock(job, temp_input_path, clean_prompt, resolution, texture_size)
+        _run_job_under_lock(job, temp_input_path, clean_prompt, resolution, texture_size, seed, decimation_target)
     )
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
 
     return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/jobs")
+async def list_jobs(limit: int = 20) -> dict:
+    ordered = sorted(jobs.values(), key=lambda j: j.created_at, reverse=True)[: max(1, min(limit, 100))]
+    return {"count": len(jobs), "jobs": [j.to_status_dict() for j in ordered]}
 
 
 @app.get("/jobs/{job_id}")

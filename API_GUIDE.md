@@ -20,9 +20,11 @@ This guide documents every endpoint, parameter, job lifecycle stage, error respo
 
 | Method | Path | Content-Type (Request) | Content-Type (Response) | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/health` | — | `application/json` | Service health, GPU/VRAM stats, queue counters |
+| `GET` | `/health` | — | `application/json` | Service health, v2.0 engine stats, live GPU util/VRAM/temp/power, FP16 cache status, queue counters |
+| `POST` | `/warmup` | — | `application/json` | Trigger background FP32 -> exact target-dtype FP16 local safetensors cache build |
 | `POST` | `/generate` | `multipart/form-data` | `application/json` | Enqueue an Image-to-3D or Text-to-3D job |
-| `GET` | `/jobs/{job_id}` | — | `application/json` | Poll job status, current stage, error, file size |
+| `GET` | `/jobs` | — | `application/json` | List recent jobs and statuses |
+| `GET` | `/jobs/{job_id}` | — | `application/json` | Poll job status, current stage, elapsed time, per-stage timings, error, file size |
 | `GET` | `/jobs/{job_id}/download` | — | `model/gltf-binary` | Download the generated PBR-textured `.glb` |
 
 ---
@@ -36,18 +38,28 @@ Check whether the API is online, verify GPU availability, inspect free/total VRA
 ```json
 {
   "status": "ok",
+  "engine_version": "2.0.0",
   "gpu_name": "Tesla T4",
   "compute_capability": "sm_75",
   "vram_free_mb": 14709.8,
   "vram_total_mb": 14912.7,
   "vram_free_gb": 14.37,
   "vram_total_gb": 14.56,
+  "ram_available_gb": 48.5,
   "attn_backend": "sdpa",
   "dtype": "float16",
+  "turbo_kernels": true,
+  "fp16_cache_files": 7,
+  "fp16_cache_ready": true,
+  "warmup_status": "idle",
   "low_vram": true,
   "max_resolution": 1024,
   "queued_jobs": 0,
-  "processing_jobs": 0
+  "processing_jobs": 0,
+  "gpu_util_pct": 0.0,
+  "gpu_temp_c": 42.0,
+  "gpu_power_w": 12.5,
+  "gpu_sm_clock_mhz": 300.0
 }
 ```
 
@@ -65,6 +77,8 @@ Submits a 3D generation job to the async background queue. Strictly **1 GPU job 
 | `prompt` | String | Optional* | `null` | Text description. If sent **without** `image`, generates a centered white-background studio reference image via `sdxl-turbo` (`fp16`) (or `TEXT2IMG_API_URL`), unloads VRAM completely, then runs Pixal3D. If sent **with** `image`, the image is passed directly to Pixal3D and `prompt` is logged as metadata. |
 | `resolution` | Integer | Optional | `1024` | Range `256–1024` (hard-capped at `1024` on Tesla T4). |
 | `texture_size` | Integer | Optional | `2048` | Range `512–4096`. Recommended `2048` on T4 for crisp PBR textures and fast baking. |
+| `seed` | Integer | Optional | `42` | Random seed for reproducible 3D generation. |
+| `decimation_target` | Integer | Optional | `500000` | Target triangle budget (`10000–2000000`) during CuMesh simplification. |
 
 *\*Validation rule: At least one of `image` or `prompt` must be provided.*
 
