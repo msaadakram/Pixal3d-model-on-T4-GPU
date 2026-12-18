@@ -49,7 +49,7 @@ uv pip install --python "$PY" \
   "git+https://github.com/microsoft/MoGe.git" \
   pillow==12.0.0 imageio==2.37.2 imageio-ffmpeg==0.6.0 tqdm==4.67.1 easydict==1.13 \
   opencv-python-headless==4.12.0.88 "trimesh>=4.11" transformers==4.57.3 \
-  zstandard==0.25.0 kornia==0.8.2 timm==1.0.22 diffusers==0.37.1 accelerate==1.13.0 plyfile==1.13
+  zstandard==0.25.0 kornia==0.8.2 timm==1.0.22 diffusers==0.37.1 accelerate==1.13.0 plyfile==1.1.3
 
 uv pip install --python "$PY" --force-reinstall --no-deps \
   https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl
